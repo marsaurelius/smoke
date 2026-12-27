@@ -114,6 +114,7 @@ pub fn scanModuleForVersions(base: ?*anyopaque, prefix: []const u8, out: [][]con
     const image_base = @intFromPtr(handle);
     const image: [*]const u8 = @ptrFromInt(image_base);
     if (builtin.target.os.tag == .linux) return scanSegments(image, prefix, out);
+    if (builtin.target.os.tag == .macos) return scanMachO(image, prefix, out);
 
     var sections: [4]lib.Section = undefined;
     // The PE/ELF headers and section table sit in the first mapped page(s).
@@ -123,6 +124,53 @@ pub fn scanModuleForVersions(base: ?*anyopaque, prefix: []const u8, out: [][]con
     const sec = sections[0];
     const bytes = image[@intCast(sec.addr)..@intCast(sec.addr + sec.size)];
     return findVersions(bytes, prefix, out);
+}
+
+/// The Mach-O path: walk the load commands (always mapped) to find `__TEXT,__cstring`, and add
+/// the image slide to its address to reach the version strings at runtime.
+fn scanMachO(image: [*]const u8, prefix: []const u8, out: [][]const u8) usize {
+    const mh_magic_64: u32 = 0xfeedfacf;
+    const lc_segment_64: u32 = 0x19;
+    const header_size = 32;
+    if (std.mem.readInt(u32, image[0..4], .little) != mh_magic_64) return 0;
+    const ncmds = std.mem.readInt(u32, image[16..20], .little);
+
+    var slide: ?usize = null;
+    var count: usize = 0;
+    // Two passes over the load commands: `__TEXT` first for the slide, then its sections.
+    var pass: u8 = 0;
+    while (pass < 2) : (pass += 1) {
+        var offset: usize = header_size;
+        var i: u32 = 0;
+        while (i < ncmds) : (i += 1) {
+            const cmd = std.mem.readInt(u32, image[offset..][0..4], .little);
+            const cmdsize = std.mem.readInt(u32, image[offset + 4 ..][0..4], .little);
+            if (cmdsize < 8) return count;
+            defer offset += cmdsize;
+            if (cmd != lc_segment_64) continue;
+            const segname = std.mem.sliceTo(image[offset + 8 ..][0..16], 0);
+            if (!std.mem.eql(u8, segname, "__TEXT")) continue;
+            const vmaddr = std.mem.readInt(u64, image[offset + 24 ..][0..8], .little);
+            if (pass == 0) {
+                slide = @intFromPtr(image) -% @as(usize, @intCast(vmaddr));
+                continue;
+            }
+            const nsects = std.mem.readInt(u32, image[offset + 64 ..][0..4], .little);
+            var sec_off = offset + 72; // first `section_64`
+            var s: u32 = 0;
+            while (s < nsects) : (s += 1) {
+                const sectname = std.mem.sliceTo(image[sec_off..][0..16], 0);
+                if (std.mem.eql(u8, sectname, "__cstring")) {
+                    const addr = std.mem.readInt(u64, image[sec_off + 32 ..][0..8], .little);
+                    const size = std.mem.readInt(u64, image[sec_off + 40 ..][0..8], .little);
+                    const bytes: [*]const u8 = @ptrFromInt((slide orelse return count) +% @as(usize, @intCast(addr)));
+                    count = collectVersions(bytes[0..@intCast(size)], prefix, out, count);
+                }
+                sec_off += 80; // sizeof(section_64)
+            }
+        }
+    }
+    return count;
 }
 
 /// The ELF path. The loader does not map the section table, which sits at the end of the
@@ -348,9 +396,9 @@ test "hookInterface swaps the mapped vtable slot and records the original; dedup
     hookInterface(&groups, instance, "STEAMAPPS_INTERFACE_VERSION008");
 
     // The slot now calls our hook; the recorded original still reaches the real body.
-    try std.testing.expectEqual(@as(u32, 2), @as(Fn, @ptrCast(vtable[ord]))());
+    try std.testing.expectEqual(@as(u32, 2), @as(Fn, @ptrCast(@alignCast(vtable[ord])))());
     const original = swappedOriginal("ISteamApps_GetDLCCount", null) orelse return error.TestExpectedOriginal;
-    try std.testing.expectEqual(@as(u32, 1), @as(Fn, @ptrCast(original))());
+    try std.testing.expectEqual(@as(u32, 1), @as(Fn, @ptrCast(@alignCast(original)))());
 
     // Re-hooking the same pointer is a no-op (no duplicate swap record).
     const before = swaps_count;
@@ -361,9 +409,9 @@ test "hookInterface swaps the mapped vtable slot and records the original; dedup
     // next sighting of the same pointer hooks it again, and the original stays the real body.
     vtable[ord] = @ptrCast(&S.orig);
     hookInterface(&groups, instance, "STEAMAPPS_INTERFACE_VERSION008");
-    try std.testing.expectEqual(@as(u32, 2), @as(Fn, @ptrCast(vtable[ord]))());
+    try std.testing.expectEqual(@as(u32, 2), @as(Fn, @ptrCast(@alignCast(vtable[ord])))());
     try std.testing.expectEqual(before + 1, swaps_count);
-    try std.testing.expectEqual(@as(u32, 1), @as(Fn, @ptrCast(swappedOriginal("ISteamApps_GetDLCCount", null).?))());
+    try std.testing.expectEqual(@as(u32, 1), @as(Fn, @ptrCast(@alignCast(swappedOriginal("ISteamApps_GetDLCCount", null).?)))());
 }
 
 test "hookInterface skips a function absent from a present version (no wrong-slot swap)" {
@@ -474,10 +522,10 @@ test "swappedOriginal answers with the original of the caller's own vtable" {
     hookInterface(&groups, @ptrCast(&vp2), "STEAMAPPS_INTERFACE_VERSION008");
 
     const Fn = *const fn () callconv(.c) u32;
-    try std.testing.expectEqual(@as(u32, 1), @as(Fn, @ptrCast(swappedOriginal("ISteamApps_GetDLCCount", @ptrCast(&vp1)).?))());
-    try std.testing.expectEqual(@as(u32, 2), @as(Fn, @ptrCast(swappedOriginal("ISteamApps_GetDLCCount", @ptrCast(&vp2)).?))());
+    try std.testing.expectEqual(@as(u32, 1), @as(Fn, @ptrCast(@alignCast(swappedOriginal("ISteamApps_GetDLCCount", @ptrCast(&vp1)).?)))());
+    try std.testing.expectEqual(@as(u32, 2), @as(Fn, @ptrCast(@alignCast(swappedOriginal("ISteamApps_GetDLCCount", @ptrCast(&vp2)).?)))());
     // A vtable with no record falls back to the first one.
-    try std.testing.expectEqual(@as(u32, 1), @as(Fn, @ptrCast(swappedOriginal("ISteamApps_GetDLCCount", @ptrCast(&unknown)).?))());
+    try std.testing.expectEqual(@as(u32, 1), @as(Fn, @ptrCast(@alignCast(swappedOriginal("ISteamApps_GetDLCCount", @ptrCast(&unknown)).?)))());
 }
 
 test "hookInterface does not re-swap a shared vtable slot (no recursion corruption)" {
@@ -515,7 +563,7 @@ test "hookInterface does not re-swap a shared vtable slot (no recursion corrupti
     // swap would have captured our own hook, recursing forever on call-through).
     try std.testing.expectEqual(@as(usize, 1), swaps_count);
     const original = swappedOriginal("ISteamApps_GetDLCCount", null) orelse return error.TestExpectedOriginal;
-    try std.testing.expectEqual(@as(u32, 1), @as(Fn, @ptrCast(original))());
+    try std.testing.expectEqual(@as(u32, 1), @as(Fn, @ptrCast(@alignCast(original)))());
 }
 
 test "forEachLookupVersion visits the embedded interface versions" {
@@ -576,4 +624,31 @@ test "scanSegments rejects an image without the ELF magic" {
     var buf: [128]u8 align(@alignOf(std.elf.ElfN.Ehdr)) = @splat(0);
     var out: [4][]const u8 = undefined;
     try std.testing.expectEqual(@as(usize, 0), scanSegments(&buf, steam_client, &out));
+}
+
+test "scanMachO finds interface versions in a synthetic __TEXT,__cstring section" {
+    // One 64-bit header, one __TEXT segment (vmaddr 0) and one __cstring section holding the
+    // strings, laid out so each section address equals its offset in the buffer.
+    var buf: [512]u8 align(8) = @splat(0);
+    std.mem.writeInt(u32, buf[0..4], 0xfeedfacf, .little); // magic
+    std.mem.writeInt(u32, buf[16..20], 1, .little); // ncmds
+    const seg = 32;
+    std.mem.writeInt(u32, buf[seg..][0..4], 0x19, .little); // LC_SEGMENT_64
+    std.mem.writeInt(u32, buf[seg + 4 ..][0..4], 72 + 80, .little); // cmdsize
+    @memcpy(buf[seg + 8 ..][0.."__TEXT".len], "__TEXT");
+    std.mem.writeInt(u64, buf[seg + 24 ..][0..8], 0, .little); // vmaddr
+    std.mem.writeInt(u32, buf[seg + 64 ..][0..4], 1, .little); // nsects
+    const sec = seg + 72;
+    @memcpy(buf[sec..][0.."__cstring".len], "__cstring");
+    const text = "xx\x00SteamClient021\x00junk\x00SteamClient023\x00";
+    const text_at = 256;
+    @memcpy(buf[text_at..][0..text.len], text);
+    std.mem.writeInt(u64, buf[sec + 32 ..][0..8], text_at, .little); // addr
+    std.mem.writeInt(u64, buf[sec + 40 ..][0..8], text.len, .little); // size
+
+    var out: [4][]const u8 = undefined;
+    const n = scanMachO(&buf, steam_client, &out);
+    try std.testing.expectEqual(@as(usize, 2), n);
+    try std.testing.expectEqualStrings("SteamClient021", out[0]);
+    try std.testing.expectEqualStrings("SteamClient023", out[1]);
 }

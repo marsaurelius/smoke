@@ -217,7 +217,11 @@ fn renderCheck(out: *Io.Writer, records: []const Record) !void {
     const banner = findPrefix(records, "smoke ");
     const mode = findPrefix(records, "detected ");
     const forwarding = findPrefix(records, "proxy exports: resolved ");
-    const detoured = findContains(records, "CreateInterface detoured");
+    // Windows and Linux detour steamclient's CreateInterface; macOS cannot patch code, so it
+    // hooks through wrapped exports or, when injected, once Steam has started.
+    const detoured = findContains(records, "CreateInterface detoured") orelse
+        findContains(records, "hooking through wrapped steam_api exports") orelse
+        findContains(records, "hook mode: Steam initialized");
     const appid = findContains(records, "app id ");
     const dlc = findContains(records, "reported:");
 

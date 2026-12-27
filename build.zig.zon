@@ -1,6 +1,6 @@
 .{
     .name = .smoke,
-    .version = "5.0.1",
+    .version = "5.0.1-macos.1",
     .fingerprint = 0x4946e97a41269ab7, // Changing this has security and trust implications.
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
@@ -8,8 +8,8 @@
         // `pouch` module. A plain build resolves it from this file, needing no account,
         // token, or special access.
         .pouch = .{
-            .url = "git+https://github.com/acidicoala/pouch.git#00be1301f340ae0978128f9c8e57a7ea0d94fd05",
-            .hash = "pouch-0.0.0-gN0O6l53BQBHx63B8sGO20rvsdKcql7esUeLxPb8I-E-",
+            .url = "git+https://github.com/marsaurelius/pouch.git#9a7540e45303de70800b8b943dfc844e12000d5c",
+            .hash = "pouch-0.0.0-gN0O6s2vBQCzAtmRMV1yC0tYXXr-WISftUpJqFY5soCn",
         },
         // Backs `-Ddev-pouch`, which builds against a sibling `../pouch` checkout instead.
         // Lazy, so a plain build never looks for a sibling that is not there.

@@ -29,6 +29,7 @@ pub const platform = @import("platform.zig");
 pub const proxy_exports = @import("proxy_exports.zig");
 pub const update = @import("update.zig");
 pub const steam = struct {
+    pub const export_wrappers = @import("steam/export_wrappers.zig");
     pub const abi = @import("steam/abi.zig");
     pub const interfaces = @import("steam/interfaces.zig");
     pub const client = @import("steam/client.zig");
@@ -52,6 +53,16 @@ comptime {
 comptime {
     if (builtin.target.os.tag == .linux and !builtin.is_test) {
         _ = @import("entry_linux.zig");
+    }
+}
+
+// ── macOS entry ──────────────────────────────────────────────────────────────
+// A dylib has neither DllMain nor `.init_array`; dyld runs the `__mod_init_func` slots instead.
+comptime {
+    if (builtin.target.os.tag == .macos and !builtin.is_test) {
+        _ = @import("entry_macos.zig");
+        // Defines the wrapped steam_api exports (a decl nothing else names is never analyzed).
+        _ = @import("steam/export_wrappers.zig");
     }
 }
 

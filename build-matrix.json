@@ -3,5 +3,7 @@
   { "name": "🐧 Linux x86",         "os": "ubuntu-26.04", "target": "x86-linux-gnu",    "suffix": "linux-x86",   "ship": true },
   { "name": "🪟 Windows x64",       "os": "windows-2025", "target": "x86_64-windows",   "suffix": "windows-x64", "ship": true },
   { "name": "🪟 Windows x86",       "os": "windows-2025", "target": "x86-windows",      "suffix": "windows-x86", "ship": true },
-  { "name": "🍷 Windows x64 (Wine)", "os": "ubuntu-26.04", "target": "x86_64-windows",   "wine": true,            "ship": false }
+  { "name": "🍷 Windows x64 (Wine)", "os": "ubuntu-26.04", "target": "x86_64-windows",   "wine": true,            "ship": false },
+  { "name": "🍎 macOS arm64",       "os": "macos-latest", "target": "aarch64-macos",                               "ship": false },
+  { "name": "🍎 macOS x64",         "os": "macos-latest", "target": "x86_64-macos",     "rosetta": true,          "ship": false }
 ]

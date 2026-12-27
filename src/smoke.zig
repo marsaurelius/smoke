@@ -87,6 +87,9 @@ fn checkSelfDuplicates(gpa: std.mem.Allocator) void {
 /// best-effort update check; skipped in debug builds to avoid network noise while developing.
 pub fn postInit() void {
     if (builtin.mode == .debug) return;
+    // No update feed exists for the macOS build, and a network request from inside a game
+    // process is not worth its risk in an experimental port.
+    if (builtin.target.os.tag == .macos) return;
     const thread = std.Thread.spawn(.{}, updateCheckThread, .{}) catch |e| {
         logger.debug("update-check thread spawn failed: {t}", .{ .src = @src(), .args = .{e} });
         return;

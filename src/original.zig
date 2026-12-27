@@ -32,6 +32,9 @@ pub fn isHookMode() bool {
 /// The base address of the original library's mapped image (the currency
 /// `lib.getSections` consumes), or null before it is resolved.
 pub fn baseHandle() ?*anyopaque {
+    // Hook mode on macOS injects before the game has loaded `libsteam_api`, so the base is
+    // resolved on first use, once Steam is up.
+    if (base_handle == null and hook_mode) base_handle = loadedBase(platform.steam_api_module);
     return base_handle;
 }
 
@@ -75,7 +78,7 @@ pub fn loadProxy(gpa: std.mem.Allocator) Error!void {
 pub fn locateAlreadyLoaded(gpa: std.mem.Allocator) void {
     if (loadedBase(platform.steam_api_module)) |base| {
         base_handle = base;
-        proxy_exports.initFromLoadedModule(platform.steam_api_module ++ ".so");
+        proxy_exports.initFromLoadedModule(platform.steam_api_module ++ platform.lib_ext);
         return;
     }
     if (builtin.target.os.tag == .linux) loadOriginalByGlob(gpa);

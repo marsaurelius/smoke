@@ -12,6 +12,7 @@ smoke is a Zig reimplementation of [SmokeAPI](https://github.com/acidicoala/Smok
 * `🛅` Emulate Inventory item ownership
 * `📄` Optional configuration
 * `🐧` Support for 32-bit and 64-bit Windows and Linux systems
+* `🍎` Support for macOS on Apple silicon and Intel (one universal library) _(experimental)_
 * `🎭` Self-load on Windows by posing as a system library, with no injector
 
 ## 📖 Introduction
@@ -22,7 +23,7 @@ smoke emulates Steamworks DLC ownership in games that you _legitimately_ own on 
 
 ### ❔ Which games are supported?
 
-smoke supports only games that use the Steamworks SDK to check DLC ownership. If the game folder contains no `steam_api.dll`, `steam_api64.dll`, or `libsteam_api.so`, the game is not supported. A game that uses Steamworks can still add its own checks, so first read the game's topic on the forum to learn if unlocking works.
+smoke supports only games that use the Steamworks SDK to check DLC ownership. If the game folder contains no `steam_api.dll`, `steam_api64.dll`, `libsteam_api.so`, or `libsteam_api.dylib`, the game is not supported. A game that uses Steamworks can still add its own checks, so first read the game's topic on the forum to learn if unlocking works.
 
 Also keep these points in mind:
 
@@ -49,8 +50,10 @@ Install smoke in the game folder as the instructions below tell you. After that,
 - **Advantages**:
     - The game files stay unchanged, so the installation continues to work after a game update.
     - On Linux, one launch option works for 32-bit and 64-bit games.
+    - On macOS, the game's signed app bundle stays unchanged.
 - **Disadvantages**:
-    - On Linux, you must set a Steam launch option.
+    - On Linux and macOS, you must set a Steam launch option.
+    - On macOS, the game must allow injected libraries (see below).
     - On Windows, either rename smoke to a system library the game loads, or load it with an injector such as [Koaloader].
 
 #### 🔀 Proxy mode
@@ -59,8 +62,9 @@ Install smoke in the game folder as the instructions below tell you. After that,
     - The game always loads smoke.
 - **Disadvantages**:
     - A game update can put the original library back, and then you must install smoke again.
+    - On macOS, some games refuse a `libsteam_api.dylib` that is not signed by Valve.
 
-On Linux, try hook mode first. If it does not work, try proxy mode. If neither works, read the [Troubleshooting](#-troubleshooting) section.
+On Linux and macOS, try hook mode first. If it does not work, try proxy mode. If neither works, read the [Troubleshooting](#-troubleshooting) section.
 
 ## 🛠 Installation instructions (🪟 Windows)
 
@@ -142,6 +146,37 @@ LD_PRELOAD="./libsmoke32.so:$LD_PRELOAD" ./Game.x86; exit; %command%
 
 Some games ship one `libsteam_api.so` for each bitness, for example in `Plugins/x86` and `Plugins/x86_64`. Install smoke in each folder that the game uses.
 
+## 🛠️ Installation instructions (🍎 macOS)
+
+> [!NOTE]
+> macOS support is new. It has been tested with an Intel game that runs under Rosetta on Apple silicon.
+
+### ✔️ Requirements
+
+smoke ships as one universal `libsmoke.dylib` for Apple silicon and Intel. A game that runs under Rosetta uses the Intel part. macOS loads only a signed library, so sign smoke ad hoc after you copy it: `codesign --force --sign - libsmoke.dylib`.
+
+### 🪝 Hook mode
+
+macOS loads extra libraries into a program through the `DYLD_INSERT_LIBRARIES` environment variable. Steam does not run a launch option through a shell on macOS, so `smoke-launch.sh` sets the variable and starts the game.
+
+1. Copy `libsmoke.dylib` and `smoke-launch.sh` into the game's installation folder, next to the game's `.app`. Do not put them inside the `.app`.
+2. In the Steam _Library_, open the game's _Properties_. On the _General_ tab, set these _LAUNCH OPTIONS_, with the full path of `smoke-launch.sh`:
+
+```
+"/Users/<you>/Library/Application Support/Steam/steamapps/common/<Game>/smoke-launch.sh" %command%
+```
+
+Keep the double quotes, because the path contains spaces.
+
+The game must allow injected libraries. Check its entitlements with `codesign -d --entitlements - "<Game>.app"`. The output must contain `com.apple.security.cs.allow-dyld-environment-variables`, and for an ad-hoc signed smoke also `com.apple.security.cs.disable-library-validation`. Most games that support the Steam overlay have both.
+
+### 🔀 Proxy mode
+
+1. Find `libsteam_api.dylib`, usually in `<Game>.app/Contents/Frameworks`, and rename it to `libsteam_api_o.dylib`.
+2. Copy `libsmoke.dylib` into the same folder, rename the copy to `libsteam_api.dylib`, and sign it ad hoc.
+
+Changing files inside an app bundle needs the _App Management_ permission for your terminal (_System Settings_ → _Privacy & Security_). Some games check that `libsteam_api.dylib` is signed by Valve and crash at once with any other copy. Then use hook mode.
+
 ## ⚙ Configuration
 
 smoke needs no configuration. By default, it unlocks all the DLC that it can. To change this, for example to lock some DLC, put a `smoke.config.zon` file next to the smoke library. smoke reads the file each time the game starts.
@@ -191,6 +226,8 @@ If unlocking is possible in the game, make sure that smoke is installed correctl
 In proxy mode, make sure that the smoke library has exactly the original's name and is in the original's folder. The original must have `_o` added to its name. The second character is the letter `o` (for "original"), not the digit zero `0`.
 
 In hook mode on Linux, make sure that the launch option uses `./` paths and that both libraries are in the root of the installation folder. If the launch option also sets other variables, keep `$LD_PRELOAD` at the end of the `LD_PRELOAD` value.
+
+In hook mode on macOS, make sure that the launch option has the full, quoted path of `smoke-launch.sh`, and that `libsmoke.dylib` is next to it. `smoke-launch.log` in the same folder records each start.
 
 In hook mode on Windows, make sure that the game loads the DLL that you picked, whether you renamed smoke to a system library or picked a Koaloader DLL. Not all games load `version.dll`, `winhttp.dll`, or `winmm.dll` from their folder. Use [Process Monitor] to see which DLLs the game tries to load from its folder, then rename smoke to one of those (if smoke supports it) or pick a matching Koaloader DLL.
 

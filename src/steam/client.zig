@@ -29,7 +29,19 @@ const GetISteamUtilsFn = fn (this: *anyopaque, pipe: types.HSteamPipe, version: 
 const GetAppIdFn = fn (this: *anyopaque) callconv(cc) types.AppId;
 
 var listener: ?*lib_events.Listener = null;
-var detour: ?hook.Detour = null;
+/// steamclient's own, unhooked `CreateInterface`, recorded when no inline detour is installed
+/// (where `detour.original` would otherwise supply it).
+var raw_create_interface: ?CreateInterfaceFn = null;
+/// The inline detour is x86-only and never used on macOS (patching a signed image is off the
+/// table). There the wrapped steam_api exports and vtable swaps intercept instead.
+const have_detour = hook.have_detour and !platform.is_macos;
+const Detour = if (have_detour) hook.Detour else struct {
+    fn original(_: @This(), comptime Fn: type) Fn {
+        unreachable;
+    }
+    fn deinit(_: *@This()) void {}
+};
+var detour: ?Detour = null;
 var post_init_done: std.atomic.Value(bool) = .{ .raw = false };
 
 /// Register a one-shot listener that fires when steamclient maps. Safe to call in either
@@ -67,11 +79,27 @@ fn onSteamclientLoaded(module: ?*anyopaque, context: ?*anyopaque) bool {
     if (detour != null) return true;
     logger.info("steamclient loaded @ 0x{x}", .{ .src = @src(), .args = .{@intFromPtr(handle)} });
 
+    if (comptime !have_detour) {
+        // No inline detour here: interception goes through the wrapped steam_api exports
+        // instead. Keep the genuine CreateInterface, which AppID resolution still calls.
+        if (lib.getExport(handle, "CreateInterface")) |f| raw_create_interface = @ptrCast(@alignCast(f));
+        if (original.isHookMode()) {
+            // Injected (DYLD_INSERT_LIBRARIES): the game's own steam_api is not ours, so its
+            // exports cannot be wrapped. Hook the shared ISteamClient vtable instead, but not
+            // from this callback: dyld calls it before steamclient's initializers have run.
+            logger.info("steamclient: hook mode; hooking once Steam is initialized", .{ .src = @src() });
+            startHookWorker();
+        } else {
+            logger.info("steamclient: no inline detour on this architecture; hooking through wrapped steam_api exports", .{ .src = @src() });
+        }
+        return true;
+    }
+
     const target = lib.getExport(handle, "CreateInterface") orelse {
         logger.warn("steamclient: CreateInterface export not found", .{ .src = @src() });
         return true;
     };
-    detour = hook.Detour.init(target, @ptrCast(&createInterfaceHook)) catch |e| {
+    detour = hook.Detour.init(target, @ptrCast(@alignCast(&createInterfaceHook))) catch |e| {
         logger.err("steamclient: failed to detour CreateInterface: {t}", .{ .src = @src(), .args = .{e} });
         return true;
     };
@@ -93,7 +121,7 @@ fn lateInjectFallback() void {
         logger.warn("late injection: no steamclient versions found in the steam_api image", .{ .src = @src() });
         return;
     }
-    const create_interface = (detour orelse return).original(CreateInterfaceFn);
+    const create_interface = genuineCreateInterface() orelse return;
 
     for (versions[0..n]) |v| {
         logger.info("late injection: re-creating '{s}'", .{ .src = @src(), .args = .{v} });
@@ -102,9 +130,44 @@ fn lateInjectFallback() void {
 
         const client = create_interface(version_z, null) orelse continue;
         interfaces.hookInterface(virtuals.hook_groups, client, v);
-        virtuals.rehookExistingInterfaces(client);
+        // Requesting every known interface version creates objects in steamclient that the game
+        // never asked for. On macOS only the versions the game's own steam_api names are
+        // requested, which is what reaches the game's existing instances.
+        if (comptime !platform.is_macos) virtuals.rehookExistingInterfaces(client);
         rehookImageVersions(client);
     }
+}
+
+/// Hook mode on macOS: wait on a thread until the game's `SteamAPI_Init` has finished (the
+/// Steam pipe is open), then hook. dyld reports steamclient before its initializers run, so it
+/// is not safe to hook from the load callback itself.
+fn startHookWorker() void {
+    const thread = std.Thread.spawn(.{}, hookWorker, .{}) catch |e| {
+        logger.err("hook mode: worker thread failed to start: {t}", .{ .src = @src(), .args = .{e} });
+        return;
+    };
+    thread.detach();
+}
+
+const GetPipeFn = *const fn () callconv(.c) c_int;
+extern "c" fn usleep(usec: c_uint) c_int;
+
+fn hookWorker() void {
+    const poll_us = 10_000;
+    const limit = 3000; // 30 s
+    var waited: usize = 0;
+    while (waited < limit) : (waited += 1) {
+        _ = usleep(poll_us);
+        const base = original.baseHandle() orelse continue;
+        const get_pipe: GetPipeFn = @ptrCast(@alignCast(lib.getExport(base, "SteamAPI_GetHSteamPipe") orelse continue));
+        if (get_pipe() != 0) break;
+    } else {
+        logger.warn("hook mode: Steam did not initialize within 30 s; not hooking", .{ .src = @src() });
+        return;
+    }
+    logger.info("hook mode: Steam initialized after ~{d} ms", .{ .src = @src(), .args = .{waited * poll_us / 1000} });
+    if (!post_init_done.swap(true, .seq_cst)) smoke.postInit();
+    lateInjectFallback();
 }
 
 /// Request each hooked interface version that the `steam_api` image names, through the
@@ -117,6 +180,24 @@ fn rehookImageVersions(client: *anyopaque) void {
         const n = interfaces.scanModuleForVersions(original.baseHandle(), group.prefix, &found);
         for (found[0..n]) |v| virtuals.requestExistingInterface(client, v);
     }
+}
+
+/// steamclient's genuine `CreateInterface`: the detour's trampoline where one is installed,
+/// otherwise the export recorded when steamclient loaded.
+fn genuineCreateInterface() ?CreateInterfaceFn {
+    if (comptime have_detour) {
+        if (detour) |d| return d.original(CreateInterfaceFn);
+    }
+    return raw_create_interface;
+}
+
+/// Called whenever the game obtains an interface: run deferred init once, then hook the
+/// returned interface's vtable. The detour path and the wrapped steam_api exports share it.
+pub fn onInterfaceCreated(version: []const u8, result: ?*anyopaque) void {
+    if (!post_init_done.swap(true, .seq_cst)) smoke.postInit();
+    if (result == null) return;
+    logger.debug("interface '{s}' -> 0x{x}", .{ .src = @src(), .args = .{ version, @intFromPtr(result.?) } });
+    interfaces.hookInterface(virtuals.hook_groups, result, version);
 }
 
 /// Our `CreateInterface` replacement: run deferred init once, call the original, then hook
@@ -141,7 +222,7 @@ fn createInterfaceHook(version: ?[*:0]const u8, return_code: ?*c_int) callconv(.
 /// ISteamUtils of the game's pipe, then call GetAppID. Returns null, with a warning, if
 /// steamclient was never detoured, any interface or slot is missing, or the call yields 0.
 pub fn appIdFromSteamClient() ?types.AppId {
-    const create_interface = (detour orelse return null).original(CreateInterfaceFn);
+    const create_interface = genuineCreateInterface() orelse return null;
     const client = create_interface("SteamClient007", null) orelse
         return lookupFailed("CreateInterface('SteamClient007') returned null");
     const get_utils = virtualFn(GetISteamUtilsFn, client, "ISteamClient", "GetISteamUtils") orelse
@@ -168,5 +249,5 @@ fn lookupFailed(comptime reason: []const u8) ?types.AppId {
 /// Resolve a vtable slot on `instance` by interface+function name, typed as `*const Fn`, or
 /// null if the slot can't be found.
 fn virtualFn(Fn: type, instance: *anyopaque, interface: []const u8, function: []const u8) ?*const Fn {
-    return @ptrCast(interfaces.findFunction(instance, interface, function) orelse return null);
+    return @ptrCast(@alignCast(interfaces.findFunction(instance, interface, function) orelse return null));
 }

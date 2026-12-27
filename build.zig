@@ -111,6 +111,41 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(lib);
 
+    // `zig build macos`: build arm64 and x86_64 as separate runs (one target each), join them
+    // with `lipo`, and sign the result (an unsigned library will not load on Apple silicon).
+    if (builtin.target.os.tag == .macos) {
+        const macos_step = b.step("macos", "Build the universal libsmoke.dylib into zig-out/macos");
+        const out_dir = "zig-out/macos";
+        const make_dir = b.addSystemCommand(&.{ "mkdir", "-p", out_dir });
+        make_dir.setCwd(b.path("."));
+        const lipo = b.addSystemCommand(&.{ "lipo", "-create" });
+        const slices = [_][]const u8{ "aarch64", "x86_64" };
+        for (slices) |arch| {
+            const prefix = b.fmt("zig-out/macos-{s}", .{arch});
+            const sub = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "-Doptimize=ReleaseSafe" });
+            sub.addArg(b.fmt("-Dtarget={s}-macos", .{arch}));
+            sub.addArgs(&.{ "--prefix", prefix });
+            if (dev_pouch) sub.addArg("-Ddev-pouch");
+            if (strip) sub.addArg("-Dstrip=true");
+            sub.setCwd(b.path("."));
+            sub.has_side_effects = true;
+            lipo.addArg(b.fmt("{s}/lib/libsmoke64.dylib", .{prefix}));
+            lipo.step.dependOn(&sub.step);
+        }
+        lipo.setCwd(b.path("."));
+        lipo.addArgs(&.{ "-output", b.fmt("{s}/libsmoke.dylib", .{out_dir}) });
+        lipo.step.dependOn(&make_dir.step);
+        lipo.has_side_effects = true;
+        // Joining the slices drops the signature the linker gave each; Apple silicon refuses to
+        // map an unsigned library.
+        const sign = b.addSystemCommand(&.{ "codesign", "--force", "--sign", "-", b.fmt("{s}/libsmoke.dylib", .{out_dir}) });
+        sign.setCwd(b.path("."));
+        sign.step.dependOn(&lipo.step);
+        sign.has_side_effects = true;
+        macos_step.dependOn(&sign.step);
+        macos_step.dependOn(&b.addInstallFileWithDir(b.path("res/smoke-launch.sh"), .{ .custom = "macos" }, "smoke-launch.sh").step);
+    }
+
     // `zig build release` builds smoke's shipped binaries in the pinned, neutral-path container
     // (../pouch/Containerfile + ../tools/release.sh) and verifies each is stripped. It shells out to
     // docker/podman, so it needs one on the host, and stays separate from the default host build.
@@ -158,6 +193,7 @@ pub fn build(b: *std.Build) void {
     const gametest_options = b.addOptions();
     gametest_options.addOption([]const []const u8, "self_load_dlls", &self_load_dlls);
     gametest_mod.addOptions("build_options", gametest_options);
+    gametest_mod.addAnonymousImport("smoke_launch", .{ .root_source_file = b.path("res/smoke-launch.sh") });
     const gametest_exe = b.addExecutable(.{ .name = "gametest", .root_module = gametest_mod });
     // Installed beside the proxy rather than run through a build step, so the `./gametest`
     // wrapper execs it directly and its exit code and output reach the terminal unwrapped.
@@ -165,10 +201,10 @@ pub fn build(b: *std.Build) void {
         .dest_dir = .{ .override = .{ .custom = "tools" } },
     });
     // The harness drives a Steam client through its paths and processes, so the program builds
-    // on a Linux or Windows host. Its tests are portable and run on every host.
-    const host_supported = builtin.target.os.tag == .linux or builtin.target.os.tag == .windows;
+    // on a Linux, macOS, or Windows host. Its tests are portable and run on every host.
+    const host_supported = builtin.target.os.tag == .linux or builtin.target.os.tag == .windows or builtin.target.os.tag == .macos;
     const gametest_step = b.step("gametest", "Build the game-test harness into zig-out/tools");
-    gametest_step.dependOn(if (host_supported) &install_gametest.step else &b.addFail("gametest runs on a Linux or Windows host only").step);
+    gametest_step.dependOn(if (host_supported) &install_gametest.step else &b.addFail("gametest runs on a Linux, macOS, or Windows host only").step);
 
     // The harness parses Steam's VDF files and identifies ELF/PE images to pick an
     // artifact, and those decisions guard a rename that can destroy a game's library —
@@ -328,12 +364,14 @@ fn addE2e(
     const has_games = if (b.root.access(b.graph.io, e2e_games, .{})) |_| true else |_| false;
     const games = if (has_games) b.path(e2e_games) else b.addWriteFiles().add("games.zon", ".{}\n");
     exe.root_module.addAnonymousImport("games", .{ .root_source_file = games });
-    const is_windows = target.result.os.tag == .windows;
+    const os = target.result.os.tag;
+    const is_windows = os == .windows;
+    const is_macos = os == .macos;
     const is_64 = target.result.ptrBitWidth() == 64;
     // Wine opens a console window for a console program that runs without a terminal. The
     // Windows client writes its report to a file, so it needs no console.
     if (is_windows) exe.subsystem = .windows;
-    const genuine_path = genuineLibrary(b, "165", is_windows, is_64);
+    const genuine_path = genuineLibrary(b, "165", os, is_64);
     const genuine = b.path(genuine_path);
     const proton = b.option([]const u8, "proton", "Path of the proton script that runs the Windows e2e fixtures");
 
@@ -360,7 +398,9 @@ fn addE2e(
         if (prev) |p| run.step.dependOn(p);
         prev = &run.step;
 
-        if (!fixture.offline_rerun) continue;
+        // The offline rerun blocks smoke's hosts with Linux user/mount namespaces, which macOS
+        // has no equivalent of, so it runs on a Linux host (or Windows through Proton) only.
+        if (!fixture.offline_rerun or is_macos) continue;
         // The same stage again, with the cache that the first run wrote.
         const offline = if (proton) |script| protonRun(b, exe, script, prefix, &offline_wrapper) else blk: {
             const cmd = b.addSystemCommand(&offline_wrapper);
@@ -388,7 +428,7 @@ fn addE2e(
             run.setName(b.fmt("run e2e ({s}, {t})", .{ fixture.name, variant }));
             // The linked client cannot start without its library; it then restarts with the
             // staged copy.
-            if (variant == .linked) run.setEnvironmentVariable("LD_LIBRARY_PATH", b.pathResolve(&.{ b.root.root_dir.path orelse ".", b.root.sub_path, std.Io.Dir.path.dirname(genuine_path).? }));
+            if (variant == .linked) run.setEnvironmentVariable(if (is_macos) "DYLD_LIBRARY_PATH" else "LD_LIBRARY_PATH", b.pathResolve(&.{ b.root.root_dir.path orelse ".", b.root.sub_path, std.Io.Dir.path.dirname(genuine_path).? }));
             run.addArg(fixture.name);
             run.addFileArg(lib.getEmittedBin());
             run.addFileArg(genuine);
@@ -403,7 +443,7 @@ fn addE2e(
     // The fixtures that also run with the genuine library of each older SDK.
     for (e2e.sdks) |sdk| {
         if (!is_windows and !sdk.linux) continue;
-        const sdk_genuine = b.path(genuineLibrary(b, sdk.version, is_windows, is_64));
+        const sdk_genuine = b.path(genuineLibrary(b, sdk.version, os, is_64));
         for (e2e.sdk_fixtures) |name| {
             for (e2e.sdk_variants) |variant| {
                 const run = if (proton) |script| protonRun(b, exe, script, prefix, &.{}) else b.addRunArtifact(exe);
@@ -424,11 +464,12 @@ fn addE2e(
 }
 
 /// The genuine Steamworks library of SDK `version` for the target, from `e2e/steamworks_sdk_<version>`.
-fn genuineLibrary(b: *std.Build, version: []const u8, is_windows: bool, is_64: bool) []const u8 {
-    const file = if (is_windows)
-        (if (is_64) "win64/steam_api64.dll" else "win32/steam_api.dll")
-    else
-        (if (is_64) "linux64/libsteam_api.so" else "linux32/libsteam_api.so");
+fn genuineLibrary(b: *std.Build, version: []const u8, os: std.Target.Os.Tag, is_64: bool) []const u8 {
+    const file = switch (os) {
+        .windows => if (is_64) "win64/steam_api64.dll" else "win32/steam_api.dll",
+        .macos => "osx/libsteam_api.dylib",
+        else => if (is_64) "linux64/libsteam_api.so" else "linux32/libsteam_api.so",
+    };
     return b.fmt("e2e/steamworks_sdk_{s}/{s}", .{ version, file });
 }
 
@@ -623,8 +664,11 @@ fn buildIdentity(b: *std.Build, version: []const u8) []const u8 {
 /// `"5.0.0"` → `"5,0,0,0"`: the comma-separated, 4-field form a VERSIONINFO `FILEVERSION`
 /// expects, zero-padding any missing fields.
 fn versionCommas(b: *std.Build, version: []const u8) []const u8 {
+    // VERSIONINFO's numeric fields take numbers only, so drop a semver pre-release or build
+    // suffix (`5.0.1-macos.1` -> `5,0,1,0`); the string fields keep the full version.
+    const core = version[0 .. std.mem.findAny(u8, version, "-+") orelse version.len];
     var parts: [4][]const u8 = .{ "0", "0", "0", "0" };
-    var it = std.mem.tokenizeScalar(u8, version, '.');
+    var it = std.mem.tokenizeScalar(u8, core, '.');
     var i: usize = 0;
     while (it.next()) |p| : (i += 1) {
         if (i < parts.len) parts[i] = p;
