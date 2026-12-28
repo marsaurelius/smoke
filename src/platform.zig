@@ -5,6 +5,10 @@ const builtin = @import("builtin");
 
 pub const is_windows = builtin.target.os.tag == .windows;
 pub const is_linux = builtin.target.os.tag == .linux;
+pub const is_macos = builtin.target.os.tag == .macos;
+
+/// The shared-library file extension, including the dot.
+pub const lib_ext = if (is_windows) ".dll" else if (is_macos) ".dylib" else ".so";
 pub const is_64 = @sizeOf(usize) == 8;
 
 /// Process bitness: 32 or 64, from the pointer width.
@@ -12,7 +16,7 @@ pub const bitness: u8 = if (is_64) 64 else 32;
 
 /// The proxied library's module name (filename stem, no extension): the name smoke
 /// masquerades as on disk. Windows distinguishes bitness in the name (`steam_api64`
-/// vs `steam_api`); Linux uses `libsteam_api` for both.
+/// vs `steam_api`); Linux and macOS use `libsteam_api` for both.
 pub const steam_api_module = if (is_windows)
     (if (is_64) "steam_api64" else "steam_api")
 else
@@ -26,8 +30,9 @@ pub const steamclient_module = if (is_windows and is_64) "steamclient64" else "s
 /// call lands in its own exports, which overwrites a detour installed before the patch.
 pub const proton_steamclient_module = "lsteamclient";
 
-/// The read-only data section holding interface version strings: PE `.rdata` / ELF `.rodata`.
-pub const read_only_section = if (is_windows) ".rdata" else ".rodata";
+/// The read-only data section holding interface version strings: PE `.rdata` / ELF `.rodata` /
+/// Mach-O `__cstring`.
+pub const read_only_section = if (is_windows) ".rdata" else if (is_macos) "__cstring" else ".rodata";
 
 /// Compare two module names the way the loader does: case-insensitively on Windows,
 /// case-sensitively elsewhere.
@@ -39,11 +44,11 @@ pub fn moduleNameEql(a: []const u8, b: []const u8) bool {
 /// The original (renamed) library's filename, loaded in proxy mode: the proxied module
 /// with an `_o` suffix and the platform's shared-object extension. Install renames the
 /// real library to this and our proxy takes its place.
-pub const original_library_name = steam_api_module ++ "_o" ++ (if (is_windows) ".dll" else ".so");
+pub const original_library_name = steam_api_module ++ "_o" ++ lib_ext;
 
 test "bitness and original library name agree with the build target" {
     const std = @import("std");
     try std.testing.expectEqual(@as(u8, if (is_64) 64 else 32), bitness);
     try std.testing.expect(std.mem.startsWith(u8, original_library_name, steam_api_module));
-    try std.testing.expect(std.mem.endsWith(u8, original_library_name, if (is_windows) "_o.dll" else "_o.so"));
+    try std.testing.expect(std.mem.endsWith(u8, original_library_name, "_o" ++ lib_ext));
 }

@@ -41,6 +41,8 @@ Also run `zig build`, not only `zig build test`. The self-hosted backend analyze
 
 Build in `Debug` (the default) for these runs. The Debug build has no update check, so the log stays quiet and the run stays offline.
 
+On a macOS host, build the universal library first with `zig build macos`, then use `hook` (or `proxy` for a game whose `libsteam_api.dylib` is outside its `.app`). `run`, `stop`, `option`, and `compat` work too: process discovery uses libproc and `vmmap` in place of `/proc`.
+
 **Safety.** Before an install, `proxy` stops if an image in the game imports a `steam_api` name that smoke does not export. Such an image can be the executable or a plugin, such as Unity's `libCSteamworks.so`. The loader binds those names before smoke runs, so such a game would fail to load with no log to read. `gametest` never renames a file onto an existing `_o` backup, and it deletes only a file that it identifies as smoke by content. All modes are idempotent. `proxy` or `original` recovers a run that stopped between the rename and the copy.
 
 **Hook mode.** `hook` copies both Linux builds into the install folder and prints this launch option: `LD_PRELOAD="./libsmoke64.so:./libsmoke32.so:$LD_PRELOAD" %command%`. Steam's runtime helper processes inherit the variable too, so the log contains several `initializing` lines. Only the game process continues and loads Steam.

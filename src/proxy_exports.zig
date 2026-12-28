@@ -1,4 +1,4 @@
-//! Linux export forwarding. On Windows the proxy forwards via a linker `.def`
+//! Linux and macOS export forwarding. On Windows the proxy forwards via a linker `.def`
 //! (see build.zig); Linux has no such mechanism, so when smoke stands in as
 //! `libsteam_api.so` it must itself export every steam_api symbol the game links
 //! against and tail-call the genuine library for each.
@@ -8,13 +8,14 @@
 //! (resolved via the caller's `resolve` — a dlsym against `libsteam_api_o.so`). A naked
 //! jump preserves every register and the stack, so one stub forwards any signature/ABI.
 //!
-//! Generation is gated to Linux: on Windows this module exports nothing and `init` is a
+//! Generation is gated to Linux and macOS: on Windows this module exports nothing and `init` is a
 //! no-op.
 
 const builtin = @import("builtin");
 const std = @import("std");
 
-const enabled = builtin.target.os.tag == .linux;
+const enabled = builtin.target.os.tag == .linux or builtin.target.os.tag == .macos;
+const is_macos = builtin.target.os.tag == .macos;
 
 /// The forwarded export names (one per line in the embedded list), as NUL-terminated
 /// comptime slices so they can be both `@export`ed and looked up by C string. Built in two
@@ -54,6 +55,70 @@ fn isDataExport(name: []const u8) bool {
         if (std.mem.eql(u8, name, d)) return true;
     }
     return false;
+}
+
+/// Exports that get a real function instead of a naked forwarder, so the wrapper can hook the
+/// interface the original returns (see steam/export_wrappers.zig). macOS only.
+pub const wrapped_names = [_][]const u8{
+    "SteamInternal_CreateInterface",
+    "SteamInternal_FindOrCreateUserInterface",
+    "SteamInternal_FindOrCreateGameServerInterface",
+    "SteamClient",
+};
+
+fn isWrapped(comptime name: []const u8) bool {
+    if (!is_macos) return false;
+    inline for (wrapped_names) |w| {
+        if (std.mem.eql(u8, name, w)) return true;
+    }
+    return flatInterfaceVersion(name) != null;
+}
+
+/// The flat accessors `SteamAPI_Steam<Kind>_v<NNN>()` for the interface families that smoke
+/// hooks, each with the interface-version prefix its object answers to.
+const flat_kinds = [_]struct { kind: []const u8, version_prefix: []const u8 }{
+    .{ .kind = "SteamApps", .version_prefix = "STEAMAPPS_INTERFACE_VERSION" },
+    .{ .kind = "SteamUser", .version_prefix = "SteamUser" },
+    .{ .kind = "SteamInventory", .version_prefix = "STEAMINVENTORY_INTERFACE_V" },
+    .{ .kind = "SteamGameServer", .version_prefix = "SteamGameServer" },
+    .{ .kind = "SteamGameServerInventory", .version_prefix = "STEAMINVENTORY_INTERFACE_V" },
+};
+
+/// For a flat accessor export name, the interface version it returns: `SteamAPI_SteamApps_v008`
+/// -> `STEAMAPPS_INTERFACE_VERSION008`. Null for every other export, including accessors of
+/// interfaces that smoke does not hook (`SteamAPI_SteamUserStats_v012`).
+pub fn flatInterfaceVersion(comptime name: []const u8) ?[]const u8 {
+    return comptime blk: {
+        const head = "SteamAPI_";
+        if (!std.mem.startsWith(u8, name, head)) break :blk null;
+        const rest = name[head.len..];
+        for (flat_kinds) |k| {
+            if (!std.mem.startsWith(u8, rest, k.kind)) continue;
+            const tail = rest[k.kind.len..];
+            // `_v` and exactly three digits: `SteamGameServerHTTP_v003` has more between them.
+            if (tail.len != 5 or !std.mem.startsWith(u8, tail, "_v")) continue;
+            const digits = tail[2..];
+            if (!std.ascii.isDigit(digits[0]) or !std.ascii.isDigit(digits[1]) or !std.ascii.isDigit(digits[2])) continue;
+            break :blk k.version_prefix ++ digits;
+        }
+        break :blk null;
+    };
+}
+
+fn nameIndex(comptime name: []const u8) usize {
+    @setEvalBranchQuota(2_000_000);
+    for (names, 0..) |n, i| {
+        if (std.mem.eql(u8, n, name)) return i;
+    }
+    @compileError("not a forwarded export: " ++ name);
+}
+
+/// The genuine library's address for the export `name`, or null while the original is not
+/// loaded or does not export it. A wrapper calls through this.
+pub fn originalAddress(comptime name: []const u8) ?*anyopaque {
+    const i = comptime nameIndex(name);
+    const p = slots[i];
+    return if (p == missing_stubs[i]) null else p;
 }
 
 /// Runtime-resolved target addresses, one per export, indexed in lockstep with `names`. Each
@@ -97,7 +162,7 @@ pub fn initFromLibraryPath(gpa: std.mem.Allocator, path: []const u8) void {
 }
 
 /// Hook mode: fill the forwarding slots from an already-mapped module named `name_z`
-/// (e.g. `"libsteam_api.so"`). No-op off Linux.
+/// (e.g. `"libsteam_api.so"`). No-op off Linux/macOS.
 pub fn initFromLoadedModule(name_z: [*:0]const u8) void {
     if (!enabled) return;
     fillFrom(dlopen(name_z, RTLD_NOW | RTLD_NOLOAD));
@@ -134,7 +199,8 @@ fn fillFrom(original_handle: ?*anyopaque) void {
 extern "c" fn dlopen(path: [*:0]const u8, mode: c_int) ?*anyopaque;
 extern "c" fn dlsym(handle: ?*anyopaque, name: [*:0]const u8) ?*anyopaque;
 const RTLD_NOW: c_int = 2;
-const RTLD_NOLOAD: c_int = 4;
+/// `RTLD_NOLOAD` is 0x10 on macOS and 4 on Linux.
+const RTLD_NOLOAD: c_int = if (is_macos) 0x10 else 4;
 
 const pouch_logger = @import("pouch").logger;
 
@@ -145,6 +211,10 @@ const pouch_logger = @import("pouch").logger;
 /// to the target. The name keeps the reference inside the assembly, where nothing can
 /// insert a frame.
 const slots_symbol = "smoke_proxy_slots";
+
+/// The name the assembler sees: Mach-O prefixes every C symbol with an underscore, and `@export`
+/// adds that prefix itself but inline assembly does not.
+const slots_asm_symbol = if (is_macos) "_" ++ slots_symbol else slots_symbol;
 
 /// One forwarder per export, generated at comptime. `Stub(i).func` jumps to `slots[i]`
 /// without disturbing any argument register or the stack, so a single stub forwards any
@@ -158,8 +228,18 @@ fn Stub(comptime i: usize) type {
                 // so there is nothing to clobber and no register state to preserve.
                 asm volatile (std.fmt.comptimePrint(
                         "jmp *{s}+{d}(%%rip)",
-                        .{ slots_symbol, offset },
+                        .{ slots_asm_symbol, offset },
                     ));
+            } else if (builtin.target.cpu.arch == .aarch64) {
+                // x16 is the intra-procedure-call scratch register: no argument or callee-saved
+                // register is touched, so one stub forwards any signature. The slot address is
+                // formed page + offset (adrp/add); the slot index is a scaled ldr immediate.
+                asm volatile (std.fmt.comptimePrint(
+                        \\ adrp x16, {[sym]s}@PAGE
+                        \\ add x16, x16, {[sym]s}@PAGEOFF
+                        \\ ldr x16, [x16, #{[off]d}]
+                        \\ br x16
+                    , .{ .sym = slots_asm_symbol, .off = offset }));
             } else {
                 // i386 has no PC-relative data addressing, so the slot address is derived
                 // from the instruction pointer. `call`/`pop` is stack-neutral and touches
@@ -171,7 +251,7 @@ fn Stub(comptime i: usize) type {
                         \\ pop %%eax
                         \\ movl {s}+{d}-1b(%%eax), %%eax
                         \\ jmp *%%eax
-                    , .{ slots_symbol, offset }) ::: .{ .eax = true });
+                    , .{ slots_asm_symbol, offset }) ::: .{ .eax = true });
             }
         }
     };
@@ -189,6 +269,7 @@ comptime {
         // to the library and out of the steam_api surface the proxy exports.
         @export(&slots, .{ .name = slots_symbol, .visibility = .hidden });
         for (names, 0..) |name, i| {
+            if (isWrapped(name)) continue; // exported as a real function by steam/export_wrappers.zig
             @export(&Stub(i).func, .{ .name = name, .linkage = .strong });
         }
     }
@@ -216,7 +297,7 @@ test "slots start at their stubs, and an original that lacks a name keeps the st
     try std.testing.expect(missing_stubs[0] != missing_stubs[1]); // one stub per name
 
     // libc exports none of the Steam API names, so every slot must keep its stub.
-    const libc = dlopen("libc.so.6", RTLD_NOW) orelse return error.SkipZigTest;
+    const libc = dlopen(if (is_macos) "/usr/lib/libSystem.B.dylib" else "libc.so.6", RTLD_NOW) orelse return error.SkipZigTest;
     fillFrom(libc);
     for (slots, missing_stubs) |slot, stub| try std.testing.expectEqual(stub, slot);
 }
@@ -227,4 +308,17 @@ test "variables in the export list get no forwarding stub" {
         try std.testing.expect(std.mem.find(u8, @embedFile("steam_api_exports"), d) != null);
         for (names) |name| try std.testing.expect(!std.mem.eql(u8, name, d));
     }
+}
+
+test "flatInterfaceVersion maps hooked accessors and ignores the rest" {
+    try std.testing.expectEqualStrings("STEAMAPPS_INTERFACE_VERSION008", flatInterfaceVersion("SteamAPI_SteamApps_v008").?);
+    try std.testing.expectEqualStrings("SteamUser023", flatInterfaceVersion("SteamAPI_SteamUser_v023").?);
+    try std.testing.expectEqualStrings("STEAMINVENTORY_INTERFACE_V003", flatInterfaceVersion("SteamAPI_SteamInventory_v003").?);
+    try std.testing.expectEqualStrings("SteamGameServer015", flatInterfaceVersion("SteamAPI_SteamGameServer_v015").?);
+    try std.testing.expectEqualStrings("STEAMINVENTORY_INTERFACE_V003", flatInterfaceVersion("SteamAPI_SteamGameServerInventory_v003").?);
+    try std.testing.expect(flatInterfaceVersion("SteamAPI_SteamUserStats_v012") == null);
+    try std.testing.expect(flatInterfaceVersion("SteamAPI_SteamGameServerHTTP_v003") == null);
+    try std.testing.expect(flatInterfaceVersion("SteamAPI_ISteamApps_BIsDlcInstalled") == null);
+    try std.testing.expect(flatInterfaceVersion("SteamAPI_SteamApps_v08") == null);
+    try std.testing.expect(flatInterfaceVersion("SteamAPI_SteamApps_vabc") == null);
 }

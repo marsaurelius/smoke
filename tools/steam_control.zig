@@ -6,11 +6,13 @@ const builtin = @import("builtin");
 const Io = std.Io;
 
 const is_windows = builtin.target.os.tag == .windows;
-/// The Windows-host implementations, compiled only on Windows; every use sits behind a comptime
-/// `is_windows` branch, so the module and its Win32 bindings are never analyzed on Linux.
+const is_macos = builtin.target.os.tag == .macos;
+/// Host backends, each compiled only on its own OS (behind a comptime branch, so their platform
+/// bindings are never analyzed elsewhere). Linux uses `/proc` inline.
 const win = if (is_windows) @import("steam_control_windows.zig") else struct {};
+const mac = if (is_macos) @import("steam_control_macos.zig") else struct {};
 
-/// A process id: the kernel pid on Linux, the Windows process id (a `DWORD`) on Windows.
+/// A process id: the kernel pid on Linux and macOS, the Windows process id on Windows.
 pub const Pid = if (is_windows) u32 else std.posix.pid_t;
 
 const max_config_bytes = 64 * 1024 * 1024;
@@ -22,6 +24,7 @@ const signed_in_marker = "RecvMsgClientLogOnResponse() : processing complete";
 
 pub fn steamRunning(arena: std.mem.Allocator, io: Io) !bool {
     if (is_windows) return (try win.pidsNamed(arena, io, "steam.exe")).len != 0;
+    if (is_macos) return mac.running(arena, "steam_osx");
     return (try pidsNamed(arena, io, "steam")).len != 0;
 }
 
@@ -37,6 +40,8 @@ pub fn startSteam(out: *Io.Writer, arena: std.mem.Allocator, io: Io, steam_root:
     // tool's session; on Windows it is the Steam executable in the Steam folder.
     const argv: []const []const u8 = if (is_windows)
         &.{ try std.Io.Dir.path.join(arena, &.{ steam_root, "steam.exe" }), "-silent" }
+    else if (is_macos)
+        &.{ "/usr/bin/open", "-a", "Steam", "--args", "-silent" }
     else
         &.{ "setsid", "steam", "-silent" };
     _ = try std.process.spawn(io, .{ .argv = argv, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
@@ -69,7 +74,8 @@ fn fileSize(io: Io, path: []const u8) u64 {
 pub fn launch(arena: std.mem.Allocator, io: Io, app_id: []const u8) !void {
     if (is_windows) return win.launch(arena, io, app_id);
     const url = try arena.print("steam://rungameid/{s}", .{app_id});
-    var child = try std.process.spawn(io, .{ .argv = &.{ "steam", url }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+    const argv: []const []const u8 = if (is_macos) &.{ "/usr/bin/open", url } else &.{ "steam", url };
+    var child = try std.process.spawn(io, .{ .argv = argv, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
     // Steam returns at once after it hands the URL to the running client.
     _ = child.wait(io) catch {};
 }
@@ -81,6 +87,7 @@ pub fn launch(arena: std.mem.Allocator, io: Io, app_id: []const u8) !void {
 /// instead: the kernel keeps the first 15 bytes of a name, such as `LongGameName.ex` for `LongGameName.exe`.
 pub fn gamePids(arena: std.mem.Allocator, io: Io, game_dir: []const u8, exe_names: []const []const u8) ![]Pid {
     if (is_windows) return win.gamePids(arena, io, game_dir, exe_names);
+    if (is_macos) return mac.gamePids(arena, game_dir, exe_names);
     var found: std.ArrayList(std.posix.pid_t) = .empty;
     var proc = Io.Dir.cwd().openDir(io, "/proc", .{ .iterate = true }) catch return found.toOwnedSlice(arena);
     defer proc.close(io);
@@ -157,6 +164,7 @@ fn anyAlive(arena: std.mem.Allocator, io: Io, pids: []const std.posix.pid_t) !bo
 /// libraries, Proton's steamclient bridge, and the Steam overlay.
 pub fn mappedLibraries(arena: std.mem.Allocator, io: Io, pid: Pid) ![]const []const u8 {
     if (is_windows) return win.mappedLibraries(arena, io, pid);
+    if (is_macos) return mac.mappedLibraries(arena, io, pid);
     const path = try arena.print("/proc/{d}/maps", .{pid});
     // A file under /proc reports a size of 0, so read it as a stream to its end.
     const file = Io.Dir.cwd().openFile(io, path, .{}) catch return &.{};

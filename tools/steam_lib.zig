@@ -4,7 +4,9 @@
 
 const std = @import("std");
 
-pub const Format = enum { elf, pe };
+const macho = @import("macho.zig");
+
+pub const Format = enum { elf, pe, macho };
 pub const Arch = enum { x86, x64 };
 
 pub const Binary = struct {
@@ -12,8 +14,10 @@ pub const Binary = struct {
     arch: Arch,
 
     /// Path of the smoke artifact that stands in for this binary, relative to the repo root.
+    /// macOS has one universal artifact for both CPUs, so `arch` plays no part there.
     pub fn artifact(self: Binary) []const u8 {
         return switch (self.format) {
+            .macho => "zig-out/macos/libsmoke.dylib",
             .elf => switch (self.arch) {
                 .x64 => "zig-out/lib/libsmoke64.so",
                 .x86 => "zig-out/lib/libsmoke32.so",
@@ -28,6 +32,7 @@ pub const Binary = struct {
     /// The `zig build` invocation that produces `artifact`.
     pub fn buildCommand(self: Binary) []const u8 {
         return switch (self.format) {
+            .macho => "zig build macos",
             .elf => switch (self.arch) {
                 .x64 => "zig build -Dtarget=x86_64-linux-gnu",
                 .x86 => "zig build -Dtarget=x86-linux-gnu",
@@ -43,6 +48,7 @@ pub const Binary = struct {
 /// The filenames a game loads Steamworks through, and that smoke is renamed onto.
 const proxied_names = [_][]const u8{
     "libsteam_api.so",
+    "libsteam_api.dylib",
     "steam_api64.dll",
     "steam_api.dll",
 };
@@ -87,8 +93,11 @@ pub fn originalName(gpa: std.mem.Allocator, filename: []const u8) !?[]u8 {
 }
 
 /// Identify a shared library from the leading bytes of its file. Returns null when the
-/// header is truncated or is neither an ELF nor a PE image.
+/// header is truncated or is none of an ELF, a PE, or a Mach-O image.
 pub fn identify(header: []const u8) ?Binary {
+    // A Mach-O library holds code for one or both Mac CPUs; one artifact serves them all.
+    if (macho.archs(header) != null) return .{ .format = .macho, .arch = .x64 };
+
     if (std.mem.startsWith(u8, header, "\x7fELF")) {
         if (header.len < 5) return null;
         return .{ .format = .elf, .arch = switch (header[4]) {
@@ -120,6 +129,7 @@ pub fn identify(header: []const u8) ?Binary {
 
 test "isProxied accepts the loaded Steamworks names and rejects backups" {
     try std.testing.expect(isProxied("libsteam_api.so"));
+    try std.testing.expect(isProxied("libsteam_api.dylib"));
     try std.testing.expect(isProxied("steam_api64.dll"));
     try std.testing.expect(isProxied("steam_api.dll"));
     try std.testing.expect(!isProxied("libsteam_api_o.so"));
@@ -129,6 +139,7 @@ test "isProxied accepts the loaded Steamworks names and rejects backups" {
 
 test "isBackup accepts only the backups of proxied names" {
     try std.testing.expect(isBackup("libsteam_api_o.so"));
+    try std.testing.expect(isBackup("libsteam_api_o.dylib"));
     try std.testing.expect(isBackup("steam_api64_o.dll"));
     try std.testing.expect(isBackup("steam_api_o.dll"));
     try std.testing.expect(!isBackup("libsteam_api.so"));
@@ -139,6 +150,7 @@ test "backupName inserts _o before the extension" {
     const gpa = std.testing.allocator;
     for ([_][2][]const u8{
         .{ "libsteam_api.so", "libsteam_api_o.so" },
+        .{ "libsteam_api.dylib", "libsteam_api_o.dylib" },
         .{ "steam_api64.dll", "steam_api64_o.dll" },
         .{ "steam_api.dll", "steam_api_o.dll" },
     }) |case| {
@@ -181,6 +193,13 @@ test "identify reads word size from an ELF header" {
     try std.testing.expectEqual(Binary{ .format = .elf, .arch = .x86 }, identify("\x7fELF\x01\x01\x01").?);
 }
 
+test "identify recognizes a Mach-O library, thin or fat, whatever its CPU" {
+    const thin_arm = "\xcf\xfa\xed\xfe\x0c\x00\x00\x01";
+    try std.testing.expectEqual(Format.macho, identify(thin_arm).?.format);
+    const fat_header = "\xca\xfe\xba\xbe\x00\x00\x00\x01\x01\x00\x00\x07";
+    try std.testing.expectEqual(Format.macho, identify(fat_header).?.format);
+}
+
 test "identify reads the machine word from a PE header" {
     var buf: [0x50]u8 = @splat(0);
     @memcpy(buf[0..2], "MZ");
@@ -213,6 +232,7 @@ test "each identified binary names a distinct artifact and build command" {
         .{ .format = .elf, .arch = .x86 },
         .{ .format = .pe, .arch = .x64 },
         .{ .format = .pe, .arch = .x86 },
+        .{ .format = .macho, .arch = .x64 },
     }) |b| {
         try std.testing.expect(b.artifact().len > 0);
         try std.testing.expect(std.mem.startsWith(u8, b.buildCommand(), "zig build"));

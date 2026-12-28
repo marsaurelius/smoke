@@ -3,6 +3,7 @@
 //! module handle via `lib.moduleFileName`, so they sit next to the deployed proxy
 //! rather than the host's working directory.
 
+const builtin = @import("builtin");
 const std = @import("std");
 const pouch = @import("pouch");
 const lib = pouch.lib;
@@ -44,8 +45,28 @@ pub fn logPath(gpa: std.mem.Allocator) Error![]u8 {
 }
 
 /// Path of the config file (`selfDir / "<project>.config.zon"`), owned by `gpa`.
+///
+/// Inside a macOS app bundle the proxy sits in `Contents/Frameworks` or `Contents/MacOS`, where
+/// `codesign` accepts only code and rejects a loose config file. There the config lives in
+/// `Contents/Resources` instead, and is used when none sits next to the proxy.
 pub fn configPath(gpa: std.mem.Allocator) Error![]u8 {
-    return inSelfDir(gpa, globals.project_name ++ ".config.zon");
+    const primary = try inSelfDir(gpa, config_name);
+    if (comptime builtin.target.os.tag != .macos) return primary;
+    if (fileExists(primary)) return primary;
+    const bundled = inSelfDir(gpa, "../Resources/" ++ config_name) catch return primary;
+    if (!fileExists(bundled)) {
+        gpa.free(bundled);
+        return primary;
+    }
+    gpa.free(primary);
+    return bundled;
+}
+
+const config_name = globals.project_name ++ ".config.zon";
+
+fn fileExists(path: []const u8) bool {
+    std.Io.Dir.cwd().access(std.Options.debug_io, path, .{}) catch return false;
+    return true;
 }
 
 /// The on-disk cache directory (`selfDir / "cache"`), owned by `gpa`. Does not create it.

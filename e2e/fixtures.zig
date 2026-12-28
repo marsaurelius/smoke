@@ -113,16 +113,17 @@ pub const Variant = enum {
     proxy,
     /// `proxy` again in the same folder, with the hosts of smoke's DLC lists blocked.
     offline,
-    /// Hook mode, with smoke loaded before the genuine library: through `LD_PRELOAD` on
-    /// Linux, and loaded first on Windows, as a loader DLL does.
+    /// Hook mode, with smoke loaded before the genuine library: through `LD_PRELOAD` on Linux,
+    /// `DYLD_INSERT_LIBRARIES` on macOS, and loaded first on Windows, as a loader DLL does.
     preload,
-    /// `preload` in a client that links `libsteam_api.so` directly. Linux only.
+    /// `preload` in a client that links the genuine library directly. Linux and macOS.
     linked,
     /// Hook mode, with smoke loaded after `SteamAPI_InitFlat`, when the client already holds
     /// its interfaces.
     late,
 
-    /// The variants that put smoke in hook mode, on a Windows or a Linux target.
+    /// The hook-mode variants for a target. Windows has no direct-link client; Linux and macOS
+    /// share the set.
     pub fn hookVariants(windows: bool) []const Variant {
         return if (windows) &.{ .preload, .late } else &.{ .preload, .linked, .late };
     }

@@ -33,6 +33,9 @@ pub const hook_libs = [_][]const u8{
     std.Io.Dir.path.basename((steam_lib.Binary{ .format = .elf, .arch = .x86 }).artifact()),
 };
 
+/// The universal smoke build that a macOS `hook` copies into the install folder.
+const macos_hook_lib = std.Io.Dir.path.basename((steam_lib.Binary{ .format = .macho, .arch = .x64 }).artifact());
+
 /// The smoke builds that a Windows `hook` copies beside the game's executable.
 const windows_hook_libs = [_][]const u8{
     std.Io.Dir.path.basename((steam_lib.Binary{ .format = .pe, .arch = .x64 }).artifact()),
@@ -82,6 +85,7 @@ pub fn runProxy(
 
         try Io.Dir.cwd().copyFile(artifact, Io.Dir.cwd(), t.path, io, .{});
         try out.print("installed {s} -> {s}\n", .{ artifact, t.path });
+        if (binary.format == .macho) try adhocSign(out, arena, io, t.path);
 
         try writeConfigIfAbsent(out, arena, io, t.dir);
         installed += 1;
@@ -124,11 +128,14 @@ pub fn runHook(
     // `LD_PRELOAD` loads only ELF images, so a Windows game run through Proton takes smoke
     // through a loader DLL instead.
     var native = false;
+    var macos = false;
     for (targets) |t| {
         const backup_path = try std.Io.Dir.path.join(arena, &.{ t.dir, try steam_lib.backupName(arena, t.name) });
         const binary = try identifyTarget(io, t.path, backup_path) orelse continue;
         if (binary.format == .elf) native = true;
+        if (binary.format == .macho) macos = true;
     }
+    if (macos) return runHookMacos(out, arena, io, game_dir);
     if (!native) {
         const dll = loader orelse return fail(out, "a Windows game takes smoke through Koaloader: pass --loader <a Koaloader DLL that the game's .exe imports>", .{});
         return runHookWindows(out, arena, io, game_dir, dll);
@@ -160,6 +167,60 @@ pub fn runHook(
     });
     try out.print("`$LD_PRELOAD` keeps what Steam preloads itself, such as the overlay.\n", .{});
     try out.print("log      {s}/smoke.log.jsonl (after the game runs)\n", .{game_dir});
+}
+
+/// Hook mode for a macOS game: the same as Linux, with `DYLD_INSERT_LIBRARIES` for `LD_PRELOAD`.
+/// smoke goes into the install folder beside the `.app`, never inside it: the signed bundle and
+/// its Valve-signed `libsteam_api.dylib` stay untouched (a game may refuse a re-signed one).
+/// The game must allow injection: a hardened-runtime app without
+/// `allow-dyld-environment-variables` ignores the variable.
+///
+/// Steam on macOS does not run a launch option through a shell, so `VAR=value %command%` fails;
+/// a small wrapper sets the variable instead. It starts the game as macOS does on a normal start,
+/// so the game sees the same process setup either way.
+fn runHookMacos(out: *Io.Writer, arena: std.mem.Allocator, io: Io, game_dir: []const u8) !void {
+    const binary: steam_lib.Binary = .{ .format = .macho, .arch = .x64 };
+    const artifact = binary.artifact();
+    if (!exists(io, artifact)) return fail(out, "{s} not built (run: {s})", .{ artifact, binary.buildCommand() });
+
+    const dest = try std.Io.Dir.path.join(arena, &.{ game_dir, macos_hook_lib });
+    try Io.Dir.cwd().copyFile(artifact, Io.Dir.cwd(), dest, io, .{});
+    try out.print("installed {s} -> {s}\n", .{ artifact, dest });
+    try adhocSign(out, arena, io, dest);
+
+    const wrapper = try std.Io.Dir.path.join(arena, &.{ game_dir, macos_launcher });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = wrapper, .data = macos_launcher_script, .flags = .{ .permissions = .executable_file } });
+    try out.print("installed {s}\n", .{wrapper});
+
+    try out.print("\nSet this as the game's Steam launch option, then start it normally:\n\n    {s}\n\n", .{
+        try macosLaunchOption(arena, wrapper),
+    });
+    try out.print("log      {s}/smoke.log.jsonl (after the game runs)\n", .{game_dir});
+}
+
+/// The wrapper `hook` writes beside a macOS game.
+const macos_launcher = "smoke-launch.sh";
+
+/// The shipped wrapper (res/smoke-launch.sh), also installed by `zig build macos`.
+const macos_launcher_script = @embedFile("smoke_launch");
+
+/// The launch option that runs `wrapper`. Steam splits the line on spaces but honors double
+/// quotes, and install folders often contain spaces.
+fn macosLaunchOption(arena: std.mem.Allocator, wrapper: []const u8) ![]u8 {
+    return arena.print("\"{s}\" %command%", .{wrapper});
+}
+
+/// Apple silicon refuses to map a library with no signature, so a copied smoke is signed ad hoc.
+fn adhocSign(out: *Io.Writer, arena: std.mem.Allocator, io: Io, path: []const u8) !void {
+    const result = try std.process.run(arena, io, .{ .argv = &.{ "codesign", "--force", "--sign", "-", path } });
+    switch (result.term) {
+        .exited => |code| if (code == 0) {
+            try out.print("signed   {s} (ad hoc)\n", .{path});
+            return;
+        },
+        else => {},
+    }
+    return fail(out, "codesign failed for {s}: {s}", .{ path, result.stderr });
 }
 
 /// The launch option that preloads `libs` from the install folder ahead of whatever Steam
@@ -493,7 +554,7 @@ pub fn runOriginal(
     }
 
     var removed: usize = 0;
-    for (hook_libs ++ windows_hook_libs) |name| {
+    for (hook_libs ++ windows_hook_libs ++ [_][]const u8{macos_hook_lib}) |name| {
         const path = try std.Io.Dir.path.join(arena, &.{ game_dir, name });
         if (!exists(io, path)) continue;
         if (!try isSmoke(arena, io, path)) {
@@ -503,6 +564,16 @@ pub fn runOriginal(
         try Io.Dir.cwd().deleteFile(io, path);
         try out.print("removed  {s}\n", .{path});
         removed += 1;
+    }
+
+    // The macOS `hook` wrapper, matched by its header line.
+    {
+        const path = try std.Io.Dir.path.join(arena, &.{ game_dir, macos_launcher });
+        if (exists(io, path) and try hasMarker(arena, io, path, "smoke-launch.sh: starts a macOS game")) {
+            try Io.Dir.cwd().deleteFile(io, path);
+            try out.print("removed  {s}\n", .{path});
+            removed += 1;
+        }
     }
 
     // smoke from `self-load`, under a system DLL's name.
@@ -605,4 +676,15 @@ test "launchOption preloads relative paths ahead of Steam's own list" {
     // No space may appear inside the list: the loader would split the path there.
     const list = line["LD_PRELOAD=\"".len..std.mem.find(u8, line, "\" %command%").?];
     try std.testing.expect(std.mem.findScalar(u8, list, ' ') == null);
+}
+
+test "the macOS launch option quotes a wrapper path with spaces" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expectEqualStrings(
+        "\"/Games/My Game/smoke-launch.sh\" %command%",
+        try macosLaunchOption(arena.allocator(), "/Games/My Game/smoke-launch.sh"),
+    );
+    try std.testing.expect(std.mem.find(u8, macos_launcher_script, "open -W --env") != null);
+    try std.testing.expect(std.mem.find(u8, macos_launcher_script, "libsmoke.dylib") != null);
 }

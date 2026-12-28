@@ -112,7 +112,40 @@ jobs:
           sudo apt-get install -y wine
 
       - name: 🧪 Build & test
-        run: zig build -j8 test -Dtarget=${{ matrix.target }} ${{ matrix.wine && '-fwine' || '' }} --summary all
+        run: zig build -j8 test -Dtarget=${{ matrix.target }} ${{ matrix.wine && '-fwine' || '' }} ${{ matrix.rosetta && '-frosetta' || '' }} --summary all
+
+  # ───────────────────────────────────────────────────────────────────────────────────────
+  # The macOS library. `lipo` and `codesign` exist only on macOS, so it is built on a macOS runner
+  # rather than in the Linux container: both slices, joined into one universal, ad-hoc signed
+  # libsmoke.dylib, plus the hook-mode launch wrapper. The release job adds both to the archive.
+  # ───────────────────────────────────────────────────────────────────────────────────────
+  macos:
+    name: 🍎 Build the macOS library
+    needs: [gate, test]
+    if: needs.gate.outputs.release == 'yes'
+    runs-on: macos-latest
+    steps:
+      - name: 📥 Checkout
+        uses: actions/checkout@v7
+
+      - name: ⚡ Setup Zig
+        uses: mlugg/setup-zig@v2
+
+      - name: 🏗️ Build the universal library
+        run: |
+          set -euo pipefail
+          zig build macos -Dstrip=true
+          lipo -info zig-out/macos/libsmoke.dylib
+          codesign -v zig-out/macos/libsmoke.dylib
+
+      - name: 📤 Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-macos
+          path: |
+            zig-out/macos/libsmoke.dylib
+            zig-out/macos/smoke-launch.sh
+          if-no-files-found: error
 
   # ───────────────────────────────────────────────────────────────────────────────────────
   # Build the shipping libraries in the shared pinned container, attest their provenance, create
@@ -123,7 +156,7 @@ jobs:
   # ───────────────────────────────────────────────────────────────────────────────────────
   release:
     name: 🚀 Build, attest & release
-    needs: [gate, test]
+    needs: [gate, test, macos]
     if: needs.gate.outputs.release == 'yes'
     runs-on: ubuntu-26.04
     env:
@@ -180,6 +213,12 @@ jobs:
           done < <(jq -r '.[] | select(.ship) | "\(.target) \(.suffix)"' build-matrix.json)
           echo "built libraries:"; ls -l pkg
 
+      - name: 🍎 Add the macOS library
+        uses: actions/download-artifact@v4
+        with:
+          name: smoke-macos
+          path: pkg
+
       # Confirm the strip actually ran: a correctly stripped ELF carries no .debug_* sections. The
       # container passes -Dstrip=true; this is the gate that it took effect before anything ships.
       - name: 🔎 Verify the libraries are stripped
@@ -226,7 +265,7 @@ jobs:
           notes="$(cat <<EOF
           Built by [this workflow run](${run_url}).
 
-          A single archive, \`smoke-v$VERSION.zip\`, with the Windows and Linux libraries, an example \`smoke.config.zon\`, and a README. It carries a signed build-provenance attestation; verify it with:
+          A single archive, \`smoke-v$VERSION.zip\`, with the Windows, Linux, and macOS libraries, the macOS launch wrapper, an example \`smoke.config.zon\`, and a README. It carries a signed build-provenance attestation; verify it with:
 
           \`\`\`sh
           gh attestation verify smoke-v$VERSION.zip --repo ${{ github.repository }}

@@ -12,6 +12,7 @@ const elf = @import("elf.zig");
 const files = @import("gametest/files.zig");
 const install = @import("gametest/install.zig");
 const log = @import("gametest/log.zig");
+const macho = @import("macho.zig");
 const pe = @import("pe.zig");
 const play = @import("gametest/play.zig");
 const steam_control = @import("steam_control.zig");
@@ -47,7 +48,8 @@ const usage =
     \\             write a logging config, and launch the game through Steam
     \\  hook       leave the game's library alone and copy smoke beside the game. Prints
     \\             the launch option: LD_PRELOAD for a Linux game, and for a Windows game
-    \\             (Proton) WINEDLLOVERRIDES with the Koaloader DLL from --loader
+    \\             (Proton) WINEDLLOVERRIDES with the Koaloader DLL from --loader, and for
+    \\             a macOS game DYLD_INSERT_LIBRARIES
     \\  self-load  for a Windows game: copy smoke beside the game's .exe under the name
     \\             of a system DLL that the .exe loads (<value>: version, dinput8, or
     \\             dxgi; default: the first it loads), so the game loads smoke with no
@@ -162,8 +164,10 @@ test "mode names parse from the command line" {
 
 test {
     _ = elf;
+    _ = macho;
     _ = pe;
     _ = steam_control;
+    if (@import("builtin").target.os.tag == .macos) _ = @import("steam_control_macos.zig");
     _ = steam_devtools;
     _ = steam_lib;
     _ = vdf;

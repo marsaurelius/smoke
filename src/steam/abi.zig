@@ -60,6 +60,6 @@ test "ABI shim round-trips this + args + return through the swap and original()"
 
     const a: u32 = 7;
     const b: u32 = 35;
-    const got = @as(Fn, @ptrCast(vtable[ord]))(instance, a, b);
+    const got = @as(Fn, @ptrCast(@alignCast(vtable[ord])))(instance, a, b);
     try std.testing.expectEqual(@intFromPtr(instance) +% a +% b +% 1, got);
 }

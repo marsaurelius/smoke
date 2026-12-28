@@ -48,6 +48,8 @@ pub fn findSteamRoot(arena: std.mem.Allocator, io: Io, environ: std.process.Envi
     }
     const home = environ.getAlloc(arena, "HOME") catch return null;
     for ([_][]const u8{
+        // macOS keeps Steam under Application Support; the other roots are Linux's.
+        if (builtin.target.os.tag == .macos) "Library/Application Support/Steam" else ".local/share/Steam",
         ".local/share/Steam",
         ".steam/steam",
         ".steam/root",
@@ -236,6 +238,11 @@ fn steamSymbols(
     path: []const u8,
     kind: SymbolKind,
 ) ![][]const u8 {
+    // A Mach-O image is not read: its imports are not parsed, so the check passes for it, and a
+    // macOS game binary can be larger than the read limit. dyld binds by name as ELF does, but
+    // the full smoke build exports the whole Steam surface, so nothing is left to refuse.
+    const binary = try identifyFile(io, path) orelse return &.{};
+    if (binary.format == .macho) return &.{};
     const bytes = try Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(max_lib_bytes));
     if (std.mem.startsWith(u8, bytes, "MZ")) return peSteamSymbols(arena, bytes, kind);
     const syms = elf.dynamicSymbols(arena, bytes) catch return &.{};
